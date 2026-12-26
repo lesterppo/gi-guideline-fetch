@@ -1,0 +1,14 @@
+# Local runtime components (see README Setup) — not committed
+bin/
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+
+# Run outputs: benchmarks, downloaded PDFs / extracted guideline texts
+benchmark*.json
+*.pdf
+*.txt
+!targets.json
+outputs/
