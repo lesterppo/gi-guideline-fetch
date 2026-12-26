@@ -122,3 +122,8 @@ python3 -m unittest test_gi_fetch -v                  # offline tests
 ```
 
 Exit code: `fetch` returns 0 only on validated full text.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Lightpanda (downloaded separately, not
+bundled in this repo) is AGPL-3.0.
