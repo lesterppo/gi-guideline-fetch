@@ -143,5 +143,62 @@ class TestHtmlToText(unittest.TestCase):
         self.assertEqual(g.html_to_text("<p>Hi<script>x()</script> &amp; bye</p>"),
                          "Hi & bye")
 
+class TestTopicOnlyDocType(unittest.TestCase):
+    """2026-12-27 morning generalization: topic-only ACG ulcerative
+    colitis matched a competency-questions page (not_found) and AASLD
+    hepatocellular carcinoma returned a news article as summary_only,
+    while the guideline page DOI was never harvested."""
+    def test_news_rejected_guideline_page_wins(self):
+        items = [{"title": "New Cases Of Hepatocellular Carcinoma Affecting "
+                           "Americans In Rural Areas",
+                  "url": "https://www.aasld.org/news/new-cases-hepatocellular-"
+                         "carcinoma", "text": "word " * 690},
+                 {"title": "Management of Hepatocellular Carcinoma",
+                  "url": "https://www.aasld.org/practice-guidelines/"
+                         "management-hepatocellular-carcinoma", "text": ""}]
+        it, s = g.best_item(items, "hepatocellular carcinoma", "",
+                            "hepatocellular carcinoma")
+        self.assertIn("practice-guidelines", it["url"])
+    def test_competency_questions_rejected(self):
+        items = [{"title": "Competency Questions for Managing IBD: Moderate "
+                           "to Severe Ulcerative Colitis",
+                  "url": "https://gi.org/ibducforclinicians/questions/",
+                  "text": ""}]
+        it, s = g.best_item(items, "ulcerative colitis", "",
+                            "ulcerative colitis")
+        self.assertIsNone(it)
+    def test_uc_alias_matches_highlight_filename(self):
+        items = [{"title": "GuidelineHighlights\\UC-highlights-final.pdf",
+                  "url": "https://webfiles.gi.org/GuidelineHighlights\\"
+                         "UC-highlights-final.pdf", "text": ""},
+                 {"title": "polyposis-highlights.pdf",
+                  "url": "https://webfiles.gi.org/GuidelineHighlights/"
+                         "polyposis-highlights.pdf", "text": ""}]
+        it, s = g.best_item(items, "ulcerative colitis", "",
+                            "ulcerative colitis")
+        self.assertIn("UC-highlights", it["url"])
+    def test_extract_dois_cleans_zero_width(self):
+        self.assertEqual(
+            g.extract_dois("doi 10.14309/ajg.0000000000003616\u200b end"),
+            ["10.14309/ajg.0000000000003616"])
+    def test_rank_doi_links_prefers_update_over_visual_brief(self):
+        cands = [
+            ("https://doi.org//10.1097/HEP.0000000000001010",
+             "Visual Brief: Diagnosis and Management of Hepatocellular "
+             "Carcinoma"),
+            ("https://doi.org//10.1097/HEP.0000000000000466",
+             "AASLD Practice Guidance on Prevention, Diagnosis, and "
+             "Treatment of Hepatocellular Carcinoma"),
+            ("https://doi.org//10.1097/HEP.0000000000001269",
+             "Critical Update: AASLD Practice Guidance on Prevention, "
+             "Diagnosis, and Treatment of Hepatocellular Carcinoma"),
+            ("https://example.org/10.1000/unrelated", "Hepatitis B update"),
+        ]
+        ranked = g.rank_doi_links(cands, "hepatocellular carcinoma",
+                                  "hepatocellular carcinoma")
+        self.assertEqual(ranked[0][0], "10.1097/HEP.0000000000001269")
+        self.assertNotIn("10.1000/unrelated", [d for d, _, _ in ranked])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -43,7 +43,15 @@ bot-walled publisher pages are detected and recorded as blocked.
    first on every BSG page; fixed 2026-12-26 evening after a
    topic-only cholangiocarcinoma fetch picked it), ACG highlight PDF
    (labelled highlight, not full text, when <1000 words).
-   Wins: ASGE, ESGE, BSG full text.
+   Wins: ASGE, ESGE, BSG full text. Topic-only mode: non-guideline doc
+   types (news/blog/competency/video/poster) are penalised in matching
+   — topic coverage alone ties them with the guideline — and a DOI
+   harvested from the matched guideline page or highlight PDF unlocks
+   legs 2–3, after validation against the topic via Europe PMC title
+   (ACG's UC highlight PDF prints another guideline's DOI; rejected).
+   Fixed 2026-12-27 after topic-only ACG ulcerative colitis returned
+   not_found and AASLD hepatocellular carcinoma returned a news
+   article as summary_only.
 2. **europepmc** — DOI → Europe PMC lookup → PMC HTML full text
    (fullTextXML fallback, fail-soft). Wins: ACG (green OA).
 3. **fetcher** — curl_cffi TLS impersonation (tool-local `.venv` if not

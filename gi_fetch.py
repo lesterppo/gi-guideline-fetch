@@ -108,13 +108,85 @@ def leg_order(available):
 STOP = set("the and for with management guideline guidelines clinical practice update "
            "diagnosis patients adults infection disease".split())
 
-ALIASES = {"hbv": {"hepatitis", "virus"}, "hcv": {"hepatitis", "virus"}}
+ALIASES = {"hbv": {"hepatitis", "virus"}, "hcv": {"hepatitis", "virus"},
+           "uc": {"ulcerative", "colitis"}, "ibd": {"inflammatory", "bowel"},
+           "hcc": {"hepatocellular", "carcinoma"},
+           "pbc": {"primary", "biliary", "cholangitis"},
+           "psc": {"primary", "sclerosing", "cholangitis"}}
 
 def tokens(s):
     s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s or "")  # PreventiveCare -> Preventive Care
+    # keep short alias keys (uc, hcc...) despite the length filter: society
+    # filenames use them (UC-highlights-final.pdf) where titles spell it out
     out = {t for t in re.findall(r"[a-z0-9]+", s.lower())
-           if len(t) > 2 and t not in STOP}
+           if (len(t) > 2 or t in ALIASES) and t not in STOP}
     return out | set().union(*[ALIASES[t] for t in out if t in ALIASES]) if out & ALIASES.keys() else out
+
+NON_GUIDELINE = re.compile(
+    r"/news/|[-/]blog[-/]|competency|video[- ]of[- ]the[- ]week|press[- ]info|"
+    r"\bposter\b|webinar|podcast|\bquiz\b|questions for|resources for clinicians|"
+    r"featured[- ]science|annual[- ]meeting|^\s*[Pp]\d{3,}\b|^\s*oral\s+\d+\b",
+    re.I)
+GUIDELINE_PATH = re.compile(
+    r"practice[- ]guidelines?|clinical[- ]guidance|/guidelines?/|guideline[- ]highlights?",
+    re.I)
+
+def doc_type_adjust(title, url):
+    """Topic-token coverage saturates at 1.0 for any page naming the topic,
+    so news/blog/competency pages tie with the guideline itself and win by
+    list order. Penalise non-guideline doc types, prefer guideline paths."""
+    hay = f"{title} {url}"
+    adj = 0.0
+    if NON_GUIDELINE.search(hay):
+        adj -= 0.6
+    if GUIDELINE_PATH.search(hay):
+        adj += 0.3
+    if re.search(r"\bguidelines?\b|\bguidance\b", title or "", re.I):
+        adj += 0.2
+    return adj
+
+def is_non_guideline(url, title=""):
+    return bool(NON_GUIDELINE.search(f"{title} {url}"))
+
+DOI_RE = re.compile(r"10\.\d{4,9}/[^\s\"'<>\\]+")
+
+def extract_dois(text):
+    """DOIs in text/URLs, cleaned of trailing punctuation and the
+    zero-width characters society PDFs embed after them."""
+    out = []
+    for d in DOI_RE.findall(text or ""):
+        d = d.split("~")[0].strip(".,;:)\u200b\ufeff")
+        if d and d not in out:
+            out.append(d)
+    return out
+
+def rank_doi_links(cands, query, topic=""):
+    """Rank (url, anchor_text) DOI links found on a guideline landing page.
+    Pages link the current guideline beside older versions and visual
+    briefs; rank by topic coverage of the anchor and guideline wording,
+    preferring updates. Returns [(doi, url, anchor)] best first, only
+    anchors covering >=2/3 of the topic."""
+    scored = []
+    for url, anchor in cands:
+        dois = extract_dois(url)
+        if not dois:
+            continue
+        s = 5.0 * match_score(topic or query, anchor)
+        if match_score(topic or query, anchor) < 0.66:
+            continue
+        if re.search(r"guideline|guidance", anchor, re.I):
+            s += 2.0
+        if re.search(r"\bupdate\b|critical update", anchor, re.I):
+            s += 1.0
+        if re.search(r"visual brief|summary|highlight|consensus", anchor, re.I):
+            s -= 3.0
+        scored.append((s, dois[0], url, anchor))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    seen, out = set(), []
+    for _s, doi, url, anchor in scored:
+        if doi.lower() not in seen:
+            seen.add(doi.lower()); out.append((doi, url, anchor))
+    return out
 
 def match_score(query, candidate):
     """Overlap coefficient of distinctive tokens: |intersection| / min(|q|,|c|).
@@ -244,12 +316,13 @@ def best_item(items, query, doi="", topic=""):
     which caused wrong-guideline matches). Require >=2/3 topic coverage."""
     best, best_s = None, 0.0
     for it in items or []:
-        hay = f"{it.get('title','')} {it.get('url','')}"
+        hay = f"{it.get('title','')} {it.get('url','')}".replace("\\", "/")
         s = match_score(topic or query, hay)
         if doi and doi.lower() in f"{hay} {it.get('text','')[:500]}".lower():
             s += 2.0
         # tie-break: full title-query overlap (e.g. AGA adults vs IBD)
         s += 0.1 * match_score(query, hay)
+        s += doc_type_adjust(it.get("title", ""), it.get("url", ""))
         if s > best_s:
             best, best_s = it, s
     if best is not None and best_s < 0.66:
@@ -284,7 +357,10 @@ def rank_pdf_candidates(cands, query, doi="", topic=""):
     return sorted(uniq, key=score, reverse=True)
 
 def society_pdf(society, query, doi, attempts, topic=""):
-    """Society-hosted PDF extraction the repo CLI lacks (ESGE/BSG/ACG)."""
+    """Society-hosted PDF extraction the repo CLI lacks (ESGE/BSG/ACG).
+    Returns (text, url, harvested_doi): text only when validated full
+    text; a highlight/summary PDF still yields its citation DOI so the
+    Europe PMC / fetcher legs can run in topic-only mode."""
     soc = society.upper()
     if soc == "ESGE":
         # repo CLI link extraction misses some slugs; scan raw page-JSON too
@@ -307,7 +383,7 @@ def society_pdf(society, query, doi, attempts, topic=""):
             it, s = best_item(items, query, doi, topic)
             if not it:
                 attempts.append(attempt("reverse-api:esge-pdf", "", 0, "", "no_listing_match"))
-                return "", ""
+                return "", "", ""
             slug = it["url"].rstrip("/").split("/")[-1]
         api = f"https://www.esge.com/api/live/pages/{slug}"
         status, _, body = http_get(api); pause()
@@ -320,15 +396,16 @@ def society_pdf(society, query, doi, attempts, topic=""):
             pdfs.sort(key=lambda u: suffix not in u)
         if not pdfs:
             attempts.append(attempt("reverse-api:esge-pdf", api, status, "", "no_pdf_in_page_json"))
-            return "", ""
-        return download_pdf(pdfs[0], "reverse-api:esge-pdf", attempts)
+            return "", "", ""
+        text, url = download_pdf(pdfs[0], "reverse-api:esge-pdf", attempts)
+        return (text if validate(text) == "full_text" else ""), url, ""
     if soc == "BSG":
         items, err = repo_cli(["guidelines", "--society", "bsg", "-n", "100", "--json"])
         pause()
         it, s = best_item(items, query, doi, topic)
         if not it:
             attempts.append(attempt("reverse-api:bsg-pdf", "", 0, "", "no_listing_match"))
-            return "", ""
+            return "", "", ""
         status, _, body = http_get(it["url"]); pause()
         raw = body.decode("utf-8", "replace")
         cands = [(urllib.parse.urljoin(it["url"], html.unescape(u)),
@@ -340,26 +417,28 @@ def society_pdf(society, query, doi, attempts, topic=""):
                  if ".pdf" in c[0].lower() or "getmedia" in c[0].lower()]
         if not cands:
             attempts.append(attempt("reverse-api:bsg-pdf", it["url"], status, "", "no_pdf_on_page"))
-            return "", ""
+            return "", "", ""
         # Ranked, not page order: the header Strategy PDF precedes the
         # guideline PDF on every BSG page. Try until validated full text.
         text, url = "", ""
         for cand_url, _anchor in rank_pdf_candidates(cands, query, doi, topic)[:3]:
             text, url = download_pdf(cand_url, "reverse-api:bsg-pdf", attempts)
-            if text:
-                return text, url
-        return "", url
+            if validate(text) == "full_text":
+                return text, url, ""
+        return "", url, ""
     if soc == "ACG":
         items, err = repo_cli(["guidelines", "--society", "acg", "-n", "50", "--json"])
         pause()
         it, s = best_item(items, query, doi, topic)
         if not it:
             attempts.append(attempt("reverse-api:acg-pdf", "", 0, "", "no_listing_match"))
-            return "", ""
+            return "", "", ""
         text, url = download_pdf(it["url"], "reverse-api:acg-pdf", attempts)
         if text and words(text) < 1000 and attempts:
             attempts[-1]["note"] = (attempts[-1]["note"] + " highlight_not_full_text").strip()
-        return text, url
+        harvested = extract_dois(text)
+        return (text if validate(text) == "full_text" else ""), url, \
+            (harvested[0] if harvested else "")
     if soc == "EASL":
         items, err = repo_cli(["guidelines", "--society", "easl", "-n", "20", "--json"])
         pause()
@@ -369,21 +448,45 @@ def society_pdf(society, query, doi, attempts, topic=""):
             text = html_to_text(body.decode("utf-8", "replace"))
             attempts.append(attempt("reverse-api:easl-cpg", final, status, text,
                                     "landing_page_no_society_pdf"))
-            return (text if validate(text) == "full_text" else ""), final
+            return (text if validate(text) == "full_text" else ""), final, ""
         attempts.append(attempt("reverse-api:easl-cpg", "", 0, "", "no_listing_match"))
-    return "", ""
+    return "", "", ""
 
 def download_pdf(url, leg, attempts):
+    url = (url or "").replace("\\", "/")  # ACG listing has backslash paths
     status, final, data = http_get(url); pause()
     text, note = pdf_to_text(data) if status == 200 else ("", f"http_{status}")
     a = attempt(leg, final, status, text, note)
     a["bytes"] = len(data)
     attempts.append(a)
-    return (text if a["verdict"] == "full_text" else ""), final
+    return text, final  # caller decides; summary text may carry a DOI
+
+def harvest_doi_from_page(url, query, topic, attempts):
+    """Topic-only mode: a matched guideline landing page (AASLD stub,
+    37 words) links the journal DOI; harvesting it lets the Europe PMC
+    and fetcher legs run instead of dying on no_doi/no_url."""
+    if not url or url.lower().endswith(".pdf"):
+        return ""
+    status, final, body = http_get(url.replace("\\", "/")); pause()
+    if status != 200:
+        return ""
+    raw = body.decode("utf-8", "replace")
+    cands = [(urllib.parse.urljoin(final, html.unescape(u)), html_to_text(a))
+             for u, a in re.findall(r'href="([^"]+)"[^>]*>(.*?)</a>',
+                                    raw, re.I | re.S)]
+    ranked = rank_doi_links(cands, query, topic)
+    if ranked:
+        doi, link, anchor = ranked[0]
+        attempts.append(attempt("reverse-api:doi-harvest", link, 200, "",
+                                f"doi={doi} anchor={anchor[:80]}"))
+        return doi
+    return ""
 
 def leg_reverse_api(society, topic, title, doi, attempts):
+    """Returns (text, url, title, harvested_doi)."""
     soc = society.lower()
     query = f"{topic} {title}"
+    matched_url, matched_title = "", ""
     # search first (ASGE sole-hit), then guidelines list (AGA target lives there)
     for cmd in (["search", topic, "--society", soc, "-n", "10", "--full", "--json"],
                 ["guidelines", "--society", soc, "-n", "50", "--full", "--json"]):
@@ -398,14 +501,19 @@ def leg_reverse_api(society, topic, title, doi, attempts):
                         f"match={s:.2f} title={it.get('title','')[:80]}")
             attempts.append(a)
             if a["verdict"] == "full_text":
-                return text, it.get("url", ""), it.get("title", "")
+                return text, it.get("url", ""), it.get("title", ""), ""
+            if not matched_url and not is_non_guideline(it.get("url", ""),
+                                                        it.get("title", "")):
+                matched_url, matched_title = it.get("url", ""), it.get("title", "")
         else:
             attempts.append(attempt("reverse-api", "", 200, "",
                                     f"no_match cmd={cmd[0]} items={len(items or [])}"))
-    text, url = society_pdf(society, query, doi, attempts, topic)
+    text, url, harvested = society_pdf(society, query, doi, attempts, topic)
     if text:
-        return text, url, title
-    return "", "", ""
+        return text, url, title, harvested
+    if not doi and not harvested:
+        harvested = harvest_doi_from_page(matched_url, query, topic, attempts)
+    return "", matched_url, matched_title, harvested
 
 # ---------------- leg 2: Europe PMC / PMC ----------------
 
@@ -558,9 +666,29 @@ def fetch_guideline(society="", topic="", doi="", title="", url=""):
     text = ""
     for leg in legs:
         if leg == "reverse-api" and society:
-            text, u, t = leg_reverse_api(society, topic or title, title, doi, attempts)
+            text, u, t, harvested = leg_reverse_api(
+                society, topic or title, title, doi, attempts)
             if t:
                 result["title"] = result["title"] or t
+            if harvested and not doi:
+                # Topic-only: a harvested DOI unlocks the Europe PMC and
+                # fetcher legs, but society pages/PDFs print wrong DOIs
+                # (ACG's UC highlight PDF cites the perioperative-cirrhosis
+                # guideline, 2026-12-27) — validate it against the topic
+                # via Europe PMC title before trusting it.
+                meta = europepmc_lookup(harvested)
+                mtitle = meta.get("title", "")
+                if mtitle and match_score(topic or title, mtitle) < 0.66:
+                    attempts.append(attempt(
+                        "reverse-api:doi-harvest", "", 200, "",
+                        f"rejected doi={harvested} title_mismatch: "
+                        f"{mtitle[:80]}"))
+                else:
+                    doi = harvested
+                    url = f"https://doi.org/{doi}"
+                    result["doi"] = doi
+                    if mtitle:
+                        result["title"] = mtitle
         elif leg == "europepmc":
             text, u = leg_europepmc(doi, attempts, meta or None)
         elif leg == "fetcher":
@@ -573,8 +701,11 @@ def fetch_guideline(society="", topic="", doi="", title="", url=""):
             result.update(verdict="full_text", leg=leg, words=words(text), url=u)
             result["_text"] = text
             return result
-    # no full text: report best partial seen
-    best = max(attempts, key=lambda a: a["words"], default=None)
+    # no full text: report best partial seen, but never a news/blog/
+    # competency page that merely names the topic (AASLD HCC returned a
+    # 690-word news article as summary_only, 2026-12-27)
+    partials = [a for a in attempts if not is_non_guideline(a["url"])]
+    best = max(partials, key=lambda a: a["words"], default=None)
     if best and best["words"] >= 300:
         result.update(verdict="summary_only", leg=best["leg"], words=best["words"],
                       url=best["url"] or url)
