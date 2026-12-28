@@ -200,5 +200,116 @@ class TestTopicOnlyDocType(unittest.TestCase):
         self.assertNotIn("10.1000/unrelated", [d for d, _, _ in ranked])
 
 
+class TestHepatitisLetterAndMatchedTitle(unittest.TestCase):
+    """2026-12-28 generalization to the remaining societies: topic-only
+    "hepatitis B" matched EASL Autoimmune Hepatitis (1.60) over cpg-hbv
+    and WGO acute viral hepatitis / hepatitis C tied hepatitis B at 1.0,
+    because the single-letter discriminator was dropped and hbv/hcv
+    alias expansions were identical. AGA C. difficile returned the
+    adults summary under the IBD title with no DOI harvested (the DOI
+    is page text, not a link)."""
+    def test_hepatitis_b_distinct_from_c_and_acute(self):
+        items = [
+            {"title": "management of acute viral hepatitis",
+             "url": "https://www.worldgastroenterology.org/guidelines/"
+                    "global-guidelines/management-of-acute-viral-hepatitis",
+             "text": ""},
+            {"title": "hepatitis c",
+             "url": "https://www.worldgastroenterology.org/guidelines/"
+                    "global-guidelines/hepatitis-c", "text": ""},
+            {"title": "hepatitis b",
+             "url": "https://www.worldgastroenterology.org/guidelines/"
+                    "global-guidelines/hepatitis-b", "text": ""}]
+        it, s = g.best_item(items, "hepatitis B", "", "hepatitis B")
+        self.assertTrue(it["url"].endswith("hepatitis-b"))
+    def test_easl_autoimmune_real_title_does_not_beat_hbv(self):
+        items = [
+            {"title": "New EASL Clinical Practice Guidelines on the "
+                      "management of Autoimmune Hepatitis",
+             "url": "https://easl.eu/easl-cpgs-autoimmune-hepatitis-2025/",
+             "text": ""},
+            {"title": "cpg hbv", "url": "https://easl.eu/publication/cpg-hbv/",
+             "text": ""}]
+        it, s = g.best_item(items, "hepatitis B", "", "hepatitis B")
+        self.assertIn("cpg-hbv", it["url"])
+    def test_autoimmune_alone_rejected_for_hepatitis_b(self):
+        items = [{"title": "New EASL Clinical Practice Guidelines on the "
+                           "management of Autoimmune Hepatitis",
+                  "url": "https://easl.eu/easl-cpgs-autoimmune-hepatitis-2025/",
+                  "text": ""}]
+        it, s = g.best_item(items, "hepatitis B", "", "hepatitis B")
+        self.assertIsNone(it)
+    def test_hbv_hcv_token_sets_differ(self):
+        self.assertNotEqual(g.tokens("hbv"), g.tokens("hcv"))
+        self.assertEqual(g.match_score("hepatitis B", "hepatitis C"), 0.5)
+    def test_matched_title_follows_best_partial(self):
+        stub = [{"title": "Management of Clostridioides difficile "
+                          "infection in IBD",
+                 "url": "https://gastro.org/ibd/", "text": ""}]
+        summary = [{"title": "Management of Clostridioides difficile "
+                             "infection in adults",
+                    "url": "https://gastro.org/adults/",
+                    "text": "word " * 666}]
+        calls = iter([stub, summary])
+        orig_cli, orig_pdf, orig_harvest = (g.repo_cli, g.society_pdf,
+                                            g.harvest_doi_from_page)
+        g.repo_cli = lambda args: (next(calls), "")
+        g.society_pdf = lambda *a, **k: ("", "", "")
+        g.harvest_doi_from_page = lambda *a, **k: ""
+        g.pause = lambda: None
+        try:
+            text, url, title, doi = g.leg_reverse_api(
+                "aga", "Clostridioides difficile", "", "", [])
+        finally:
+            g.repo_cli, g.society_pdf = orig_cli, orig_pdf
+            g.harvest_doi_from_page = orig_harvest
+        self.assertIn("adults", title)
+        self.assertTrue(url.endswith("/adults/"))
+    def test_zero_text_match_fetches_matched_page(self):
+        items = [{"title": "hepatitis b",
+                  "url": "https://www.worldgastroenterology.org/guidelines/"
+                         "global-guidelines/hepatitis-b", "text": ""}]
+        calls = iter([[], items])
+        orig = (g.repo_cli, g.society_pdf, g.harvest_doi_from_page,
+                g.http_get, g.pause)
+        g.repo_cli = lambda args: (next(calls), "")
+        g.society_pdf = lambda *a, **k: ("", "", "")
+        g.harvest_doi_from_page = lambda *a, **k: ""
+        g.http_get = lambda url: (200, url, ("<p>" + "word " * 800
+                                             + "</p>").encode())
+        g.pause = lambda: None
+        attempts = []
+        try:
+            text, url, title, doi = g.leg_reverse_api(
+                "wgo", "hepatitis B", "", "", attempts)
+        finally:
+            (g.repo_cli, g.society_pdf, g.harvest_doi_from_page,
+             g.http_get, g.pause) = orig
+        self.assertEqual(title, "hepatitis b")
+        page = [a for a in attempts if a["leg"] == "reverse-api:matched-page"]
+        self.assertEqual(len(page), 1)
+        self.assertEqual(page[0]["words"], 800)
+    def test_harvest_single_text_doi(self):
+        orig_get, orig_pause = g.http_get, g.pause
+        g.http_get = lambda url: (200, url, b"<p>Cite: 10.1016/j.cgh.2026.05.007</p>")
+        g.pause = lambda: None
+        try:
+            doi = g.harvest_doi_from_page(
+                "https://gastro.org/adults/", "Clostridioides difficile",
+                "Clostridioides difficile", [])
+        finally:
+            g.http_get, g.pause = orig_get, orig_pause
+        self.assertEqual(doi, "10.1016/j.cgh.2026.05.007")
+    def test_harvest_ambiguous_text_dois_skipped(self):
+        orig_get, orig_pause = g.http_get, g.pause
+        g.http_get = lambda url: (200, url, b"10.1000/aaa 10.1000/bbb")
+        g.pause = lambda: None
+        try:
+            doi = g.harvest_doi_from_page("https://x.example/", "topic",
+                                          "topic", [])
+        finally:
+            g.http_get, g.pause = orig_get, orig_pause
+        self.assertEqual(doi, "")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -51,7 +51,17 @@ bot-walled publisher pages are detected and recorded as blocked.
    (ACG's UC highlight PDF prints another guideline's DOI; rejected).
    Fixed 2026-12-27 after topic-only ACG ulcerative colitis returned
    not_found and AASLD hepatocellular carcinoma returned a news
-   article as summary_only.
+   article as summary_only. Hepatitis letters are normalised
+   (hepatitis B → hbv, distinct from hcv) and matching gates on raw
+   topic coverage, so guideline-wording bonuses cannot lift a
+   half-matching wrong document; the matched title follows the best
+   partial seen, a sole citation DOI printed as page text is harvested
+   (Europe PMC-validated), and a zero-text listing match fetches the
+   matched page itself — fixed 2026-12-28 after topic-only
+   "hepatitis B" matched EASL Autoimmune Hepatitis / WGO acute viral
+   hepatitis, AGA C. difficile returned the adults summary under the
+   IBD title with no DOI, and WGO hepatitis B matched correctly but
+   yielded 0 words.
 2. **europepmc** — DOI → Europe PMC lookup → PMC HTML full text
    (fullTextXML fallback, fail-soft). Wins: ACG (green OA).
 3. **fetcher** — curl_cffi TLS impersonation (tool-local `.venv` if not

@@ -108,7 +108,8 @@ def leg_order(available):
 STOP = set("the and for with management guideline guidelines clinical practice update "
            "diagnosis patients adults infection disease".split())
 
-ALIASES = {"hbv": {"hepatitis", "virus"}, "hcv": {"hepatitis", "virus"},
+ALIASES = {"hbv": {"hepatitis"}, "hcv": {"hepatitis"}, "hav": {"hepatitis"},
+           "hdv": {"hepatitis"}, "hev": {"hepatitis"},
            "uc": {"ulcerative", "colitis"}, "ibd": {"inflammatory", "bowel"},
            "hcc": {"hepatocellular", "carcinoma"},
            "pbc": {"primary", "biliary", "cholangitis"},
@@ -116,6 +117,15 @@ ALIASES = {"hbv": {"hepatitis", "virus"}, "hcv": {"hepatitis", "virus"},
 
 def tokens(s):
     s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s or "")  # PreventiveCare -> Preventive Care
+    # The discriminating letter in hepatitis B/C/D/E is a single character
+    # and the length filter below would drop it, collapsing every viral
+    # hepatitis (and hbv/hcv, whose alias expansions were identical) into
+    # one token set: topic-only "hepatitis B" matched EASL Autoimmune
+    # Hepatitis and WGO acute viral hepatitis at 1.0 (2026-12-28).
+    # Normalise to the abbreviation so B and C stay distinct.
+    s = re.sub(r"\bhepatitis\s*[- ]?\s*([a-e])\b",
+               lambda m: f"hepatitis h{m.group(1).lower()}v", s, flags=re.I)
+    s = re.sub(r"\bhepatitis\s+delta\b", "hepatitis hdv", s, flags=re.I)
     # keep short alias keys (uc, hcc...) despite the length filter: society
     # filenames use them (UC-highlights-final.pdf) where titles spell it out
     out = {t for t in re.findall(r"[a-z0-9]+", s.lower())
@@ -314,18 +324,25 @@ def repo_cli(args, timeout=120):
 def best_item(items, query, doi="", topic=""):
     """Match on distinctive topic-token coverage of title/url (not body text,
     which caused wrong-guideline matches). Require >=2/3 topic coverage."""
-    best, best_s = None, 0.0
+    best, best_s, best_raw, best_doi = None, 0.0, 0.0, False
     for it in items or []:
         hay = f"{it.get('title','')} {it.get('url','')}".replace("\\", "/")
-        s = match_score(topic or query, hay)
-        if doi and doi.lower() in f"{hay} {it.get('text','')[:500]}".lower():
+        raw = match_score(topic or query, hay)
+        s = raw
+        doi_hit = bool(doi and doi.lower()
+                       in f"{hay} {it.get('text','')[:500]}".lower())
+        if doi_hit:
             s += 2.0
         # tie-break: full title-query overlap (e.g. AGA adults vs IBD)
         s += 0.1 * match_score(query, hay)
         s += doc_type_adjust(it.get("title", ""), it.get("url", ""))
         if s > best_s:
-            best, best_s = it, s
-    if best is not None and best_s < 0.66:
+            best, best_s, best_raw, best_doi = it, s, raw, doi_hit
+    # Gate on raw topic coverage, not the adjusted score: guideline
+    # wording/path bonuses (+0.5) must not lift a half-matching wrong
+    # document (Autoimmune Hepatitis for "hepatitis B") over the line.
+    if best is not None and (best_s < 0.66
+                             or (best_raw < 0.66 and not best_doi)):
         return None, best_s
     return best, best_s
 
@@ -480,13 +497,22 @@ def harvest_doi_from_page(url, query, topic, attempts):
         attempts.append(attempt("reverse-api:doi-harvest", link, 200, "",
                                 f"doi={doi} anchor={anchor[:80]}"))
         return doi
+    # Some society pages print the citation DOI as text, not a link
+    # (AGA C. difficile adults page, 2026-12-28: legs died on no_doi).
+    # Take it only when the page carries exactly one distinct DOI;
+    # the caller still validates it against the topic via Europe PMC.
+    dois = extract_dois(raw)
+    if len(dois) == 1:
+        attempts.append(attempt("reverse-api:doi-harvest", final, 200, "",
+                                f"doi={dois[0]} source=page_text"))
+        return dois[0]
     return ""
 
 def leg_reverse_api(society, topic, title, doi, attempts):
     """Returns (text, url, title, harvested_doi)."""
     soc = society.lower()
     query = f"{topic} {title}"
-    matched_url, matched_title = "", ""
+    matched_url, matched_title, matched_words = "", "", -1
     # search first (ASGE sole-hit), then guidelines list (AGA target lives there)
     for cmd in (["search", topic, "--society", soc, "-n", "10", "--full", "--json"],
                 ["guidelines", "--society", soc, "-n", "50", "--full", "--json"]):
@@ -502,15 +528,39 @@ def leg_reverse_api(society, topic, title, doi, attempts):
             attempts.append(a)
             if a["verdict"] == "full_text":
                 return text, it.get("url", ""), it.get("title", ""), ""
-            if not matched_url and not is_non_guideline(it.get("url", ""),
-                                                        it.get("title", "")):
-                matched_url, matched_title = it.get("url", ""), it.get("title", "")
+            # Keep the best partial seen, not the first: AGA search leg
+            # matched the C. difficile-in-IBD stub (0 words) before the
+            # guidelines leg found the adults summary (666 words), and
+            # the result carried the IBD title + harvested from the
+            # wrong page (2026-12-28).
+            if (a["words"] > matched_words
+                    and not is_non_guideline(it.get("url", ""),
+                                             it.get("title", ""))):
+                matched_url = it.get("url", "")
+                matched_title = it.get("title", "")
+                matched_words = a["words"]
         else:
             attempts.append(attempt("reverse-api", "", 200, "",
                                     f"no_match cmd={cmd[0]} items={len(items or [])}"))
     text, url, harvested = society_pdf(society, query, doi, attempts, topic)
     if text:
         return text, url, title, harvested
+    if matched_url and matched_words == 0 \
+            and not matched_url.lower().endswith(".pdf") \
+            and not any(a["url"] == matched_url and a["words"] > 0
+                        for a in attempts):
+        # Some society listings carry no body text in the CLI at all
+        # (WGO: every item text=""), so a correct match yielded
+        # not_found/0 words while the matched page itself holds a
+        # 1,735-word summary (2026-12-28). Fetch the matched page.
+        status, final, body = http_get(matched_url.replace("\\", "/")); pause()
+        if status == 200:
+            page_text = html_to_text(body.decode("utf-8", "replace"))
+            attempts.append(attempt("reverse-api:matched-page", final,
+                                    status, page_text,
+                                    f"title={matched_title[:80]}"))
+            if validate(page_text) == "full_text":
+                return page_text, final, matched_title, harvested
     if not doi and not harvested:
         harvested = harvest_doi_from_page(matched_url, query, topic, attempts)
     return "", matched_url, matched_title, harvested
