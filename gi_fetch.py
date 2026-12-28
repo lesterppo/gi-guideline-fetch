@@ -321,7 +321,7 @@ def repo_cli(args, timeout=120):
     except Exception as e:
         return None, f"repo_cli_error: {e}"
 
-def best_item(items, query, doi="", topic=""):
+def best_item(items, query, doi="", topic="", society=""):
     """Match on distinctive topic-token coverage of title/url (not body text,
     which caused wrong-guideline matches). Require >=2/3 topic coverage."""
     best, best_s, best_raw, best_doi = None, 0.0, 0.0, False
@@ -336,6 +336,13 @@ def best_item(items, query, doi="", topic=""):
         # tie-break: full title-query overlap (e.g. AGA adults vs IBD)
         s += 0.1 * match_score(query, hay)
         s += doc_type_adjust(it.get("title", ""), it.get("url", ""))
+        # Own-society tie-break: society listings also carry other bodies'
+        # guidelines (BSG lists the NICE coeliac guideline beside its own,
+        # both scoring 1.30 for "coeliac disease", and list order picked
+        # NICE -- 2026-12-28). A fetch for a society means its own
+        # document when coverage ties.
+        if society and society.lower() in tokens(it.get("title", "")):
+            s += 0.15
         if s > best_s:
             best, best_s, best_raw, best_doi = it, s, raw, doi_hit
     # Gate on raw topic coverage, not the adjusted score: guideline
@@ -369,19 +376,27 @@ def rank_pdf_candidates(cands, query, doi="", topic=""):
         return s
     seen, uniq = set(), []
     for cand in cands:
+        # Corporate site-wide PDFs are never the guideline, and merely
+        # ranking them last is not enough: on a page with no guideline
+        # PDF (BSG's NICE coeliac page) the Strategy Document was the
+        # only candidate, got downloaded, and its 2,163 words were
+        # promoted to the result as summary_only (2026-12-28).
+        if re.search(r"strategy|policies|annual[- ]report",
+                     f"{urllib.parse.unquote(cand[0])} {cand[1]}", re.I):
+            continue
         if cand[0] not in seen:
             seen.add(cand[0]); uniq.append(cand)
     return sorted(uniq, key=score, reverse=True)
 
 def society_pdf(society, query, doi, attempts, topic=""):
     """Society-hosted PDF extraction the repo CLI lacks (ESGE/BSG/ACG).
-    Returns (text, url, harvested_doi): text only when validated full
+    Returns (text, url, harvested_doi, matched_title): text only when validated full
     text; a highlight/summary PDF still yields its citation DOI so the
     Europe PMC / fetcher legs can run in topic-only mode."""
     soc = society.upper()
     if soc == "ESGE":
         # repo CLI link extraction misses some slugs; scan raw page-JSON too
-        slug = ""
+        slug, matched_title = "", ""
         status, _, body = http_get("https://www.esge.com/api/live/pages/guidelines")
         pause()
         if status != 200:
@@ -391,17 +406,19 @@ def society_pdf(society, query, doi, attempts, topic=""):
         slugs = set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+){2,}", raw))
         cands = [{"title": s.replace("-", " "), "url": f"https://www.esge.com/{s}",
                   "text": ""} for s in slugs]
-        it, s = best_item(cands, query, doi, topic)
+        it, s = best_item(cands, query, doi, topic, soc)
         if it:
             slug = it["url"].rstrip("/").split("/")[-1]
+            matched_title = it.get("title", "")
         if not slug:
             items, err = repo_cli(["guidelines", "--society", "esge", "-n", "50", "--json"])
             pause()
-            it, s = best_item(items, query, doi, topic)
+            it, s = best_item(items, query, doi, topic, soc)
             if not it:
                 attempts.append(attempt("reverse-api:esge-pdf", "", 0, "", "no_listing_match"))
-                return "", "", ""
+                return "", "", "", ""
             slug = it["url"].rstrip("/").split("/")[-1]
+            matched_title = it.get("title", "")
         api = f"https://www.esge.com/api/live/pages/{slug}"
         status, _, body = http_get(api); pause()
         if status != 200:  # IncompleteRead seen once; one retry
@@ -413,16 +430,16 @@ def society_pdf(society, query, doi, attempts, topic=""):
             pdfs.sort(key=lambda u: suffix not in u)
         if not pdfs:
             attempts.append(attempt("reverse-api:esge-pdf", api, status, "", "no_pdf_in_page_json"))
-            return "", "", ""
+            return "", "", "", matched_title
         text, url = download_pdf(pdfs[0], "reverse-api:esge-pdf", attempts)
-        return (text if validate(text) == "full_text" else ""), url, ""
+        return (text if validate(text) == "full_text" else ""), url, "", matched_title
     if soc == "BSG":
         items, err = repo_cli(["guidelines", "--society", "bsg", "-n", "100", "--json"])
         pause()
-        it, s = best_item(items, query, doi, topic)
+        it, s = best_item(items, query, doi, topic, soc)
         if not it:
             attempts.append(attempt("reverse-api:bsg-pdf", "", 0, "", "no_listing_match"))
-            return "", "", ""
+            return "", "", "", ""
         status, _, body = http_get(it["url"]); pause()
         raw = body.decode("utf-8", "replace")
         cands = [(urllib.parse.urljoin(it["url"], html.unescape(u)),
@@ -434,40 +451,40 @@ def society_pdf(society, query, doi, attempts, topic=""):
                  if ".pdf" in c[0].lower() or "getmedia" in c[0].lower()]
         if not cands:
             attempts.append(attempt("reverse-api:bsg-pdf", it["url"], status, "", "no_pdf_on_page"))
-            return "", "", ""
+            return "", "", "", it.get("title", "")
         # Ranked, not page order: the header Strategy PDF precedes the
         # guideline PDF on every BSG page. Try until validated full text.
         text, url = "", ""
         for cand_url, _anchor in rank_pdf_candidates(cands, query, doi, topic)[:3]:
             text, url = download_pdf(cand_url, "reverse-api:bsg-pdf", attempts)
             if validate(text) == "full_text":
-                return text, url, ""
-        return "", url, ""
+                return text, url, "", it.get("title", "")
+        return "", url, "", it.get("title", "")
     if soc == "ACG":
         items, err = repo_cli(["guidelines", "--society", "acg", "-n", "50", "--json"])
         pause()
-        it, s = best_item(items, query, doi, topic)
+        it, s = best_item(items, query, doi, topic, soc)
         if not it:
             attempts.append(attempt("reverse-api:acg-pdf", "", 0, "", "no_listing_match"))
-            return "", "", ""
+            return "", "", "", ""
         text, url = download_pdf(it["url"], "reverse-api:acg-pdf", attempts)
         if text and words(text) < 1000 and attempts:
             attempts[-1]["note"] = (attempts[-1]["note"] + " highlight_not_full_text").strip()
         harvested = extract_dois(text)
         return (text if validate(text) == "full_text" else ""), url, \
-            (harvested[0] if harvested else "")
+            (harvested[0] if harvested else ""), it.get("title", "")
     if soc == "EASL":
         items, err = repo_cli(["guidelines", "--society", "easl", "-n", "20", "--json"])
         pause()
-        it, s = best_item(items, query, doi, topic)
+        it, s = best_item(items, query, doi, topic, soc)
         if it:
             status, final, body = http_get(it["url"]); pause()
             text = html_to_text(body.decode("utf-8", "replace"))
             attempts.append(attempt("reverse-api:easl-cpg", final, status, text,
                                     "landing_page_no_society_pdf"))
-            return (text if validate(text) == "full_text" else ""), final, ""
+            return (text if validate(text) == "full_text" else ""), final, "", it.get("title", "")
         attempts.append(attempt("reverse-api:easl-cpg", "", 0, "", "no_listing_match"))
-    return "", "", ""
+    return "", "", "", ""
 
 def download_pdf(url, leg, attempts):
     url = (url or "").replace("\\", "/")  # ACG listing has backslash paths
@@ -520,7 +537,7 @@ def leg_reverse_api(society, topic, title, doi, attempts):
         if err:
             attempts.append(attempt("reverse-api", "", 0, "", err))
             continue
-        it, s = best_item(items, query, doi, topic)
+        it, s = best_item(items, query, doi, topic, soc)
         if it:
             text = it.get("text", "")
             a = attempt("reverse-api", it.get("url", ""), 200, text,
@@ -542,9 +559,12 @@ def leg_reverse_api(society, topic, title, doi, attempts):
         else:
             attempts.append(attempt("reverse-api", "", 200, "",
                                     f"no_match cmd={cmd[0]} items={len(items or [])}"))
-    text, url, harvested = society_pdf(society, query, doi, attempts, topic)
+    text, url, harvested, pdf_title = society_pdf(society, query, doi, attempts, topic)
     if text:
-        return text, url, title, harvested
+        # Topic-only ESGE full text came back with an empty title: the
+        # match happens inside society_pdf's slug scan, invisible to the
+        # listing legs above (2026-12-28).
+        return text, url, title or pdf_title or matched_title, harvested
     if matched_url and matched_words == 0 \
             and not matched_url.lower().endswith(".pdf") \
             and not any(a["url"] == matched_url and a["words"] > 0

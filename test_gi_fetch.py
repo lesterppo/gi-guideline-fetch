@@ -85,6 +85,16 @@ class TestWrongGuidelineRegression(unittest.TestCase):
                   "text": ""}]
         it, s = g.best_item(items, "hepatitis B virus", "", "hepatitis B virus infection")
         self.assertIn("cpg-hbv", it["url"])
+    def test_own_society_wins_tie_over_external_body(self):
+        items = [{"title": "nice guideline on coeliac disease",
+                  "url": "https://www.bsg.org.uk/clinical-resource/nice-guideline-on-coeliac-disease",
+                  "text": ""},
+                 {"title": "bsg guidelines adult coeliac disease",
+                  "url": "https://www.bsg.org.uk/clinical-resource/bsg-guidelines-adult-coeliac-disease",
+                  "text": ""}]
+        it, s = g.best_item(items, "coeliac disease", "", "coeliac disease",
+                            "bsg")
+        self.assertIn("bsg-guidelines", it["url"])
     def test_no_match_returns_none(self):
         it, s = g.best_item([{"title": "hepatitis", "url": "x", "text": ""}],
                             "colonic strictures", "", "colonic strictures")
@@ -117,11 +127,18 @@ class TestBsgPdfRanking(unittest.TestCase):
             cands, "adult coeliac disease", "10.1136/gutjnl-2025-337747",
             "adult coeliac disease")
         self.assertIn("337747", ranked[0][0])
+    def test_strategy_only_page_yields_no_candidate(self):
+        # BSG NICE coeliac page: Strategy was the only PDF and its words
+        # were promoted to summary_only (2026-12-28)
+        ranked = g.rank_pdf_candidates([self.CANDS[0]], "coeliac disease",
+                                       "", "coeliac disease")
+        self.assertEqual(ranked, [])
     def test_duplicates_removed(self):
         ranked = g.rank_pdf_candidates(self.CANDS + [self.CANDS[1]],
                                        "cholangiocarcinoma", "",
                                        "cholangiocarcinoma")
-        self.assertEqual(len(ranked), 3)
+        # strategy PDF excluded outright, not merely ranked last
+        self.assertEqual(len(ranked), 2)
 
 class TestListingGrade(unittest.TestCase):
     def test_grades(self):
@@ -254,7 +271,7 @@ class TestHepatitisLetterAndMatchedTitle(unittest.TestCase):
         orig_cli, orig_pdf, orig_harvest = (g.repo_cli, g.society_pdf,
                                             g.harvest_doi_from_page)
         g.repo_cli = lambda args: (next(calls), "")
-        g.society_pdf = lambda *a, **k: ("", "", "")
+        g.society_pdf = lambda *a, **k: ("", "", "", "")
         g.harvest_doi_from_page = lambda *a, **k: ""
         g.pause = lambda: None
         try:
@@ -273,7 +290,7 @@ class TestHepatitisLetterAndMatchedTitle(unittest.TestCase):
         orig = (g.repo_cli, g.society_pdf, g.harvest_doi_from_page,
                 g.http_get, g.pause)
         g.repo_cli = lambda args: (next(calls), "")
-        g.society_pdf = lambda *a, **k: ("", "", "")
+        g.society_pdf = lambda *a, **k: ("", "", "", "")
         g.harvest_doi_from_page = lambda *a, **k: ""
         g.http_get = lambda url: (200, url, ("<p>" + "word " * 800
                                              + "</p>").encode())

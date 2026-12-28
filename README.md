@@ -62,6 +62,14 @@ bot-walled publisher pages are detected and recorded as blocked.
    hepatitis, AGA C. difficile returned the adults summary under the
    IBD title with no DOI, and WGO hepatitis B matched correctly but
    yielded 0 words.
+   Own-society documents win coverage ties over other bodies' guidelines
+   listed on the same site, corporate strategy/policy PDFs are excluded
+   from PDF candidates outright (not merely ranked last), and
+   society-PDF matches carry their title back — fixed 2026-12-28 after
+   topic-only BSG "coeliac disease" matched the NICE guideline page
+   (tie with BSG's own, list order won) and returned the site-wide
+   Strategy Document as a 2,163-word summary, while ESGE full text
+   came back with an empty title.
 2. **europepmc** — DOI → Europe PMC lookup → PMC HTML full text
    (fullTextXML fallback, fail-soft). Wins: ACG (green OA).
 3. **fetcher** — curl_cffi TLS impersonation (tool-local `.venv` if not
